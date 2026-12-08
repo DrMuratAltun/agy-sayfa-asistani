@@ -2,6 +2,8 @@
 
 AGY Sayfa Asistanı, Chrome ve diğer Chromium tarayıcılarında yan panelde çalışan bir sayfa asistanıdır. Açık sayfayı, seçili metni, PDF'i ya da ekrandaki görüntüyü okur ve sorularınızı yanıtlar. Model olarak bilgisayarınızda kurulu Antigravity CLI'yi (`agy`) kullanır. Bu yüzden ayrı bir API anahtarı gerekmez, istekler kendi Antigravity hesabınızın kotasından düşer.
 
+İsterseniz bilgisayarınızdaki Ollama modellerini de kullanabilirsiniz. Ollama açıksa sohbet modelleri listede "Yerel (Ollama)" grubunda görünür ve sayfa metni bilgisayardan çıkmaz.
+
 ## Neler yapar
 
 - Sayfayı özetler, sayfa hakkındaki sorulara yanıt verir ve iki sekmeyi karşılaştırır.
@@ -20,12 +22,15 @@ Eklenti sayfaya kendiliğinden tıklamaz, form göndermez ve başka siteye gitme
 - API anahtarı, bearer, JWT, özel anahtar ve Luhn'dan geçen kart numarası modele gönderilmeden maskelenir.
 - "Kutuya yaz" düğmesi yalnız sizin odakladığınız alana, imlecin olduğu yere yazar. Hiçbir şeyi göndermez.
 - agy süreci boş bir `sandbox-cwd` klasöründe ve `--sandbox` bayrağıyla çalışır.
+- Ollama isteğinde araç tanımı gönderilmez. Yanıtta araç çağrısı gelirse host yanıtı durdurur. Sayfa metni, maskeleme ve yanıt denetimi agy yoluyla aynıdır.
+- Host Ollama'ya yalnız bu bilgisayarın adresinden (127.0.0.1, localhost ya da ::1) bağlanır. Başka bir adres verilirse Ollama desteği kapanır.
 
 ## Gerekenler
 
 - Chrome, Edge, Brave, Vivaldi, Arc ya da başka bir Chromium tarayıcı.
 - Python 3.10 ya da üstü.
 - Kurulu ve giriş yapılmış Antigravity CLI. Terminalde `agy models` komutu model listesi döndürmelidir.
+- Yerel model isterseniz [Ollama](https://ollama.com). Varsayılan adres `http://127.0.0.1:11434` olarak kullanılır. Farklı bir port için `AGY_OLLAMA_URL` ortam değişkenini, desteği kapatmak için `AGY_OLLAMA_URL=off` değerini kullanın.
 
 ## Kurulum
 
@@ -44,6 +49,8 @@ Kurulum betiği Chrome'u her zaman kaydeder. Edge, Brave, Vivaldi, Chromium, Arc
 
 - Ajan profilindeki `excludeDefaultComponents: true` alanı istek başına jeton yükünü yaklaşık 20 binden 1 bine indirir. Bu alan agy 1.5.24 sürümünde doğrulandı, daha eski sürümlerde denenmedi.
 - Windows'ta PDF okuma kapalıdır.
+- Görsel okuma şimdilik yalnız agy modelleriyle çalışır. Ollama modeli seçiliyken görsel gönderilirse panel AGY modeli seçmenizi ister.
+- Ollama modelleri 40.960 jetonluk bağlamla çağrılır. Bu ayar büyük modellerde ek bellek ister.
 - Fırsat taslağı komutu kuruma özel bir tablo dosyası ister ve bu depoda çalışmaz.
 - Okunmamış e-posta ve WhatsApp özetleri için ilgili sekmede oturumunuz açık olmalıdır.
 
@@ -55,7 +62,7 @@ node --test extension/tests/test_markdown_and_extractor.mjs
 
 ## Teşekkür
 
-"Kutuya yaz" düğmesi, gizli değer maskelemesi ve çoklu tarayıcı kaydı fikirleri Ceyhun Özgür Gönül'ün [ceo-asistan](https://github.com/ceygon/ceo-asistan) projesinden (MIT) alındı. Kod bu depoda yeniden yazıldı.
+"Kutuya yaz" düğmesi, gizli değer maskelemesi, Ollama desteği ve çoklu tarayıcı kaydı fikirleri Ceyhun Özgür Gönül'ün [ceo-asistan](https://github.com/ceygon/ceo-asistan) projesinden (MIT) alındı. Kod bu depoda yeniden yazıldı.
 
 ## Lisans
 

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AGY Sayfa Asistanı",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Açık web sayfalarını yerel Antigravity modelleriyle güvenli biçimde özetler ve analiz eder.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwwclrW4FcMjn8XtmKwYq/Skuis9IFeYLReOSCMU9HQ01PCV7XDryMt0vSW3utvCoMtI30GObbe1lPSaZQHtRjEXBm3HgxJiOlzA7eHa1OJGiUy4RggtMCjIGs7IHUQFkBK/IZSkZFyAb918VvtDZRs3uwcMhbQjOUxZhMaHD52QSynzHhfEY+YjwV2SAla3/1mnk6b2OurawLZewMAwlc8abcn629K5xvKnqf1u87bSj39JrZv0BCyGJt1Hos66oSO61RMvS4pq0/Ki/of3Z0yef5KsWZsZLzO0S+DQA6ypp6Ii1WkiC2TX8hQL6CKnn6QGJsWumkKIdIRiW/Zl2xQIDAQAB",
   "permissions": [

@@ -8,6 +8,8 @@ from datetime import datetime
 import hashlib
 import base64
 import binascii
+from collections import OrderedDict
+import http.client
 import json
 import os
 from pathlib import Path
@@ -16,12 +18,15 @@ import re
 import selectors
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
 import threading
 import time
-from typing import Any, BinaryIO, Optional
+from typing import Any, BinaryIO, Iterator, Optional
+import urllib.parse
+import uuid
 
 HOST_DIR = Path(__file__).resolve().parent
 if str(HOST_DIR) not in sys.path:
@@ -29,7 +34,7 @@ if str(HOST_DIR) not in sys.path:
 
 import faz1_tools  # noqa: E402
 
-HOST_VERSION = "0.3.0"
+HOST_VERSION = "0.4.0"
 IS_WINDOWS = os.name == "nt"
 PROJECT_DIR = HOST_DIR.parent
 MAC_DEFAULT_AGY_BIN = str(Path.home() / ".local" / "bin" / "agy")
@@ -111,6 +116,32 @@ MAX_INJECTION_SAMPLE_CHARS = 60
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 SID_UUID_RE = re.compile(r"^[0-9a-f-]{36}$")
 RESUME_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+# Yerel Ollama modelleri (8 Ara 2026). Model araçsız çalışır, istek yalnız döngü adresine gider.
+OLLAMA_PREFIX = "ollama:"
+OLLAMA_MODEL_RE = re.compile(r"^ollama:([A-Za-z0-9][A-Za-z0-9._:/-]{0,119})$")
+OLLAMA_URL_ENV = "AGY_OLLAMA_URL"
+OLLAMA_DEFAULT_URL = "http://127.0.0.1:11434"
+OLLAMA_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+OLLAMA_GROUP = "Yerel (Ollama)"
+OLLAMA_CATALOG_TIMEOUT_SEC = 3.0
+OLLAMA_MAX_MODELS = 40
+OLLAMA_MAX_META_BYTES = 4 * 1024 * 1024
+OLLAMA_MAX_ERROR_BYTES = 4096
+OLLAMA_MAX_LINE_BYTES = 1024 * 1024
+# Qwen'de Türkçe metin jeton başına 3,05 karakter tuttu (8 Ara 2026). Hesap 2,8 ile pay bırakır.
+OLLAMA_NUM_CTX = 40960
+OLLAMA_OUTPUT_RESERVE_TOKENS = 4096
+OLLAMA_CHARS_PER_TOKEN = 2.8
+OLLAMA_MAX_CONVERSATIONS = 8
+OLLAMA_CONVERSATION_TTL_SEC = 2 * 3600
+OLLAMA_DOWN_MESSAGE = "Yerel Ollama'ya bağlanılamadı. Ollama uygulamasının açık olduğunu kontrol edin."
+OLLAMA_BAD_URL_MESSAGE = "Ollama adresi yalnız bu bilgisayarı gösterebilir (127.0.0.1, localhost ya da ::1)."
+OLLAMA_REMOTE_MESSAGE = (
+    "Bu Ollama modeli bulut üzerinden çalışıyor ve sayfa metni bilgisayardan çıkar. Yerel bir model seçin."
+)
+OLLAMA_CONTEXT_OVERHEAD_CHARS = 400
+OLLAMA_IMAGE_MESSAGE = "Görsel istekleri şimdilik yalnız AGY modelleriyle çalışır. Model listesinden bir AGY modeli seçin."
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 MODEL_LINE_RE = re.compile(r"^([a-z0-9][a-z0-9._-]+)(?:\t|\s{2,})(.+)$")
 GLOG_LINE_RE = re.compile(r"^[IWEF]\d{4}\s")
@@ -489,6 +520,91 @@ def redact_sensitive_text(text: str) -> tuple[str, int]:
     cleaned = SECRET_TOKEN_RE.sub(_secret, str(text or ""))
     cleaned = CARD_CANDIDATE_RE.sub(_card, cleaned)
     return cleaned, count
+
+
+def resolve_ollama_endpoint(raw: Optional[str]) -> Optional[tuple[str, int]]:
+    """Ollama adresini çözer. Yalnız döngü adresine izin verir, kapalıysa None döner."""
+    value = (raw if raw is not None else OLLAMA_DEFAULT_URL).strip()
+    if value.lower() in {"", "off", "0", "kapali", "kapalı"}:
+        return None
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme != "http" or parsed.username or parsed.password:
+        raise ValueError(OLLAMA_BAD_URL_MESSAGE)
+    host = parsed.hostname or ""
+    if host not in OLLAMA_LOOPBACK_HOSTS:
+        raise ValueError(OLLAMA_BAD_URL_MESSAGE)
+    try:
+        port = parsed.port or 11434
+    except ValueError as exc:
+        raise ValueError(OLLAMA_BAD_URL_MESSAGE) from exc
+    return host, port
+
+
+def strip_frontmatter(text: str) -> str:
+    """AGENT.md başındaki YAML bloğunu atar, sistem iletisi olarak gövdeyi döndürür."""
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            after = text.find("\n", end + 4)
+            return text[after + 1:].strip() if after != -1 else ""
+    return text.strip()
+
+
+def ollama_error_text(raw: bytes, status: Optional[int] = None) -> str:
+    """Ollama hata gövdesinden kısa ve temiz bir ileti çıkarır."""
+    detail = ""
+    try:
+        parsed = json.loads(raw.decode("utf-8", errors="replace"))
+        if isinstance(parsed, dict):
+            detail = str(parsed.get("error") or "")
+    except ValueError:
+        detail = raw.decode("utf-8", errors="replace")
+    detail = re.sub(r"[\x00-\x1f\x7f]+", " ", detail).strip()[:300]
+    prefix = f"Ollama hata döndürdü (HTTP {status})" if status else "Ollama hata döndürdü"
+    return f"{prefix}: {detail}" if detail else f"{prefix}."
+
+
+def is_remote_ollama_model(name: str, info: Any) -> bool:
+    """Ollama'nın bulut modellerini ayırır. Bu modellerde istek yerelden geçse de metin dışarı gider."""
+    if isinstance(info, dict) and (info.get("remote_host") or info.get("remote_model")):
+        return True
+    tag = name.rsplit(":", 1)[-1].lower() if ":" in name else ""
+    return tag == "cloud" or tag.endswith("-cloud") or name.lower().endswith("-cloud")
+
+
+def trim_ollama_history(messages: list[dict[str, str]], budget_chars: int) -> list[dict[str, str]]:
+    """Geçmişi en eski soru-yanıt çiftinden başlayarak bütçeye sığana dek kırpar."""
+    kept = list(messages)
+    total = sum(len(m.get("content") or "") for m in kept)
+    while kept and total > max(0, budget_chars):
+        dropped, kept = kept[:2], kept[2:]
+        total -= sum(len(m.get("content") or "") for m in dropped)
+    return kept
+
+
+class OllamaModelError(RuntimeError):
+    """Ollama isteği yanıtlamadı ya da hata döndürdü."""
+
+
+@dataclass
+class OllamaConversation:
+    model: str
+    messages: list[dict[str, str]]
+    context_hashes: set[str]
+    last_used: float
+
+
+def _abort_http(conn: http.client.HTTPConnection) -> None:
+    sock = conn.sock
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    try:
+        conn.close()
+    except OSError:
+        pass
 
 
 @dataclass(frozen=True)
@@ -1197,6 +1313,9 @@ def log_meta(log_path: Path, event: str, **fields: Any) -> None:
         "count",
         "injection_suspected",
         "leak_redacted",
+        "backend",
+        "input_tokens",
+        "output_tokens",
     }
     for key, val in fields.items():
         if key in allowed_keys:
@@ -1365,6 +1484,8 @@ class BridgeHost:
         agy_cli_dir: Path = DEFAULT_AGY_CLI_DIR,
         retention_days: int = SESSION_RETENTION_DAYS,
         retention_interval_sec: float = SESSION_RETENTION_INTERVAL_SEC,
+        ollama_url: Optional[str] = None,
+        ollama_num_ctx: int = OLLAMA_NUM_CTX,
     ) -> None:
         self.in_stream: BinaryIO = in_stream or sys.stdin.buffer
         self.out_stream: BinaryIO = out_stream or sys.stdout.buffer
@@ -1418,6 +1539,17 @@ class BridgeHost:
 
         self.retention_stop_event = threading.Event()
         self.retention_thread: Optional[threading.Thread] = None
+
+        # Adres verilmezse ortam değişkeni, o da yoksa 127.0.0.1:11434 kullanılır.
+        raw_ollama = ollama_url if ollama_url is not None else os.environ.get(OLLAMA_URL_ENV)
+        self.ollama_url_error: Optional[str] = None
+        try:
+            self.ollama_endpoint = resolve_ollama_endpoint(raw_ollama)
+        except ValueError as exc:
+            self.ollama_endpoint = None
+            self.ollama_url_error = str(exc)
+        self.ollama_num_ctx = int(ollama_num_ctx)
+        self.ollama_conversations: "OrderedDict[str, OllamaConversation]" = OrderedDict()
 
     def send(self, payload: dict[str, Any]) -> None:
         write_native_message(self.out_stream, self.write_lock, payload)
@@ -1570,30 +1702,109 @@ class BridgeHost:
             ):
                 return self.catalog_cache
 
+            agy_models: list[dict[str, str]] = []
+            error: Optional[str] = None
             problem = agy_bin_problem(self.agy_bin, is_windows=IS_WINDOWS)
             if problem:
-                return {"models": [], "error": problem}
-            models_proc = subprocess.run(
-                [self.agy_bin, "models"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=CATALOG_TIMEOUT_SEC,
-                check=False,
-                **({"creationflags": WIN_CREATE_NO_WINDOW} if IS_WINDOWS else {}),
-            )
-            models = parse_models_output(models_proc.stdout or "")
+                error = problem
+            else:
+                # agy kurulu değilse ya da yanıt vermezse yerel Ollama modelleri yine listelenir.
+                try:
+                    models_proc = subprocess.run(
+                        [self.agy_bin, "models"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=CATALOG_TIMEOUT_SEC,
+                        check=False,
+                        **({"creationflags": WIN_CREATE_NO_WINDOW} if IS_WINDOWS else {}),
+                    )
+                    agy_models = parse_models_output(models_proc.stdout or "")
+                    if not agy_models and models_proc.returncode != 0:
+                        error = "Model listesi alınamadı (agy oturumunu kontrol edin)."
+                except (OSError, subprocess.TimeoutExpired):
+                    error = "agy çalıştırılamadı. Kurulumu ve oturumu kontrol edin."
 
-            error = None
-            if not models and models_proc.returncode != 0:
-                error = "Model listesi alınamadı (agy oturumunu kontrol edin)."
-
-            result = {"models": models, "error": error}
-            if models:
+            models = agy_models + self.fetch_ollama_models()
+            result = {"models": models, "error": None if models else error}
+            if agy_models:
                 self.catalog_cache = result
                 self.catalog_ts = now
             return result
+
+    def _ollama_conn(self, timeout: float) -> http.client.HTTPConnection:
+        if self.ollama_endpoint is None:
+            raise RuntimeError(self.ollama_url_error or "Ollama desteği kapalı.")
+        host, port = self.ollama_endpoint
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _ollama_json(self, method: str, path: str, body: Optional[dict[str, Any]] = None) -> Any:
+        conn = self._ollama_conn(OLLAMA_CATALOG_TIMEOUT_SEC)
+        try:
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"Content-Type": "application/json"} if data is not None else {}
+            conn.request(method, path, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read(OLLAMA_MAX_META_BYTES)
+            if resp.status != 200:
+                raise OllamaModelError(ollama_error_text(raw, resp.status))
+            return json.loads(raw.decode("utf-8"))
+        finally:
+            conn.close()
+
+    def fetch_ollama_models(self) -> list[dict[str, str]]:
+        """Yerel Ollama'daki sohbet modellerini döndürür. Ollama kapalıysa sessizce boş döner."""
+        if self.ollama_endpoint is None:
+            return []
+        try:
+            tags = self._ollama_json("GET", "/api/tags")
+        except (OSError, ValueError, http.client.HTTPException, OllamaModelError):
+            return []
+        entries = tags.get("models") if isinstance(tags, dict) else None
+        if not isinstance(entries, list):
+            return []
+        models: list[dict[str, str]] = []
+        for entry in entries[:OLLAMA_MAX_MODELS]:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or entry.get("model") or "")
+            model_id = OLLAMA_PREFIX + name
+            if not OLLAMA_MODEL_RE.match(model_id) or is_remote_ollama_model(name, entry):
+                continue
+            capabilities: Optional[list[str]] = None
+            try:
+                show = self._ollama_json("POST", "/api/show", {"model": name})
+                if is_remote_ollama_model(name, show):
+                    continue
+                if isinstance(show, dict) and isinstance(show.get("capabilities"), list):
+                    capabilities = [str(c) for c in show["capabilities"]]
+            except (OSError, ValueError, http.client.HTTPException, OllamaModelError):
+                capabilities = None
+            if capabilities is not None:
+                # Gömme ve karar modelleri sohbet yanıtı üretmez.
+                if "completion" not in capabilities:
+                    continue
+            else:
+                details = entry.get("details") if isinstance(entry.get("details"), dict) else {}
+                families = [str(details.get("family") or "")] + [str(f) for f in details.get("families") or []]
+                if "embed" in name.lower() or any("bert" in f.lower() for f in families):
+                    continue
+            models.append({"id": model_id, "label": f"{name} (yerel)", "group": OLLAMA_GROUP})
+        return models
+
+    def _ollama_model_caps(self, name: str) -> list[str]:
+        """Model yeteneklerini her istekte sorar ve bulut modelini reddeder."""
+        try:
+            show = self._ollama_json("POST", "/api/show", {"model": name})
+        except ConnectionError as exc:
+            raise OllamaModelError(OLLAMA_DOWN_MESSAGE) from exc
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            raise OllamaModelError(f"Ollama model bilgisi okunamadı ({type(exc).__name__}).") from exc
+        if is_remote_ollama_model(name, show):
+            raise ValueError(OLLAMA_REMOTE_MESSAGE)
+        caps = show.get("capabilities") if isinstance(show, dict) else None
+        return [str(c) for c in caps] if isinstance(caps, list) else []
 
     def _catalog_worker(self, rid: str, force_refresh: bool) -> None:
         try:
@@ -1989,10 +2200,109 @@ class BridgeHost:
 
         raise ValueError(f"Desteklenmeyen görev türü: {task}")
 
+    def _budget_and_meta(
+        self, rid: str, task: Optional[str], user_prompt: str,
+        items_for_model: list[ContextItem], redacted_secrets: int,
+    ) -> tuple[list[ContextItem], int, int, bool, bool]:
+        """Bağlamı bütçeye sığdırır ve panele meta çerçevesini yollar (agy ve Ollama ortak)."""
+        injection_suspected, injection_samples = detect_prompt_injection(items_for_model)
+
+        budget_items = items_for_model
+        mevzuat_window_original_chars: Optional[int] = None
+        if (
+            task in faz1_tools.FOCUS_WINDOW_TASKS
+            and user_prompt
+            and len(items_for_model) == 1
+            and len(items_for_model[0].text) > MAX_PAGE_CHARS
+        ):
+            orig_item = items_for_model[0]
+            mevzuat_window_original_chars = len(orig_item.text)
+            windowed_text = faz1_tools.select_mevzuat_window(
+                orig_item.text, user_prompt, MAX_PAGE_CHARS
+            )
+            budget_items = [
+                ContextItem(
+                    kind=orig_item.kind,
+                    title=orig_item.title,
+                    url=orig_item.url,
+                    text=windowed_text,
+                )
+            ]
+
+        if task == "karsilastir":
+            trimmed_items, sent_chars, original_chars, truncated = apply_fair_context_budget(
+                budget_items, MAX_PAGE_CHARS
+            )
+        else:
+            trimmed_items, sent_chars, original_chars, truncated = apply_context_budget(
+                budget_items, MAX_PAGE_CHARS
+            )
+        if mevzuat_window_original_chars is not None:
+            original_chars = mevzuat_window_original_chars
+            truncated = True
+        if items_for_model:
+            meta_payload: dict[str, Any] = {
+                "type": "meta",
+                "requestId": rid,
+                "truncated": truncated,
+                "sentChars": sent_chars,
+                "originalChars": original_chars,
+                "contextCount": len(trimmed_items),
+            }
+            if injection_suspected:
+                meta_payload["injectionSuspected"] = True
+                meta_payload["injectionSamples"] = injection_samples
+            if redacted_secrets:
+                meta_payload["redactedSecrets"] = redacted_secrets
+            self.send(meta_payload)
+
+        return trimmed_items, sent_chars, original_chars, truncated, injection_suspected
+
+    def _emit_page_output(
+        self, rid: str, task: Optional[str], task_ctx: Optional[dict[str, Any]],
+        is_structured_task: bool, raw_text: str, sent_delta: bool, trimmed_items: list[ContextItem],
+    ) -> tuple[Optional[bool], bool]:
+        """Model metnini doğrular, sızıntıyı süzer ve panele yollar (agy ve Ollama ortak)."""
+        valid_structured: Optional[bool] = None
+        leak_redacted = False
+        if is_structured_task and task_ctx is not None:
+            raw_output = raw_text.strip()
+            validated = self._finalize_structured_task(task_ctx, raw_output, trimmed_items)
+            valid_structured = bool(validated.get("valid", False))
+            leak_redacted = bool(validated.get("leakRedacted", False))
+            self.send(
+                {
+                    "type": "structured",
+                    "requestId": rid,
+                    "task": task,
+                    **validated,
+                }
+            )
+        else:
+            full_text = raw_text
+            cleaned_text, leak_count = redact_is_beyni_leak(full_text)
+            leak_redacted = leak_count > 0
+            cleaned_text, _semicolon_fixes = fix_semicolons(cleaned_text)
+            if not sent_delta and cleaned_text:
+                self.send({"type": "delta", "requestId": rid, "text": cleaned_text})
+            final_payload: dict[str, Any] = {
+                "type": "final",
+                "requestId": rid,
+                "text": cleaned_text,
+            }
+            if leak_redacted:
+                final_payload["leakRedacted"] = True
+                final_payload["warnings"] = [LEAK_REDACTED_WARNING]
+            self.send(final_payload)
+
+        return valid_structured, leak_redacted
+
     def _run_page_mode(
         self, msg: dict[str, Any], rid: str, cancel_event: threading.Event
     ) -> None:
         if msg.get("image") is not None:
+            if str(msg.get("model") or "").strip().startswith(OLLAMA_PREFIX):
+                raise ValueError(OLLAMA_IMAGE_MESSAGE)
             self._run_image_mode(msg, rid, cancel_event)
             return
         started = time.monotonic()
@@ -2004,7 +2314,8 @@ class BridgeHost:
         if str(msg.get("agent") or "").strip():
             raise ValueError("Özel ajan kullanımı kaldırıldı.")
         model = str(msg.get("model") or "").strip()
-        if not SAFE_ID_RE.match(model):
+        is_ollama = bool(OLLAMA_MODEL_RE.match(model))
+        if not is_ollama and not SAFE_ID_RE.match(model):
             raise ValueError("Geçersiz model kimliği.")
 
         task_raw = str(msg.get("task") or "").strip()
@@ -2058,6 +2369,15 @@ class BridgeHost:
         else:
             prompt = user_prompt
             new_session = bool(msg.get("newSession", False))
+
+        if is_ollama:
+            self._run_ollama_page(
+                msg, rid, cancel_event, started=started, model=model, task=task,
+                task_ctx=task_ctx, is_structured_task=is_structured_task, prompt=prompt,
+                user_prompt=user_prompt, new_session=new_session, items=items,
+                redacted_secrets=redacted_secrets,
+            )
+            return
 
         # Panel süren sohbetin konuşma kimliğini gönderir. Sıcak süreç bu konuşmayı
         # taşımıyorsa yeni boş konuşma yerine bu konuşma sürdürülür (25 Kas 2026).
@@ -2145,56 +2465,9 @@ class BridgeHost:
         else:
             items_for_model = items
 
-        injection_suspected, injection_samples = detect_prompt_injection(items_for_model)
-
-        budget_items = items_for_model
-        mevzuat_window_original_chars: Optional[int] = None
-        if (
-            task in faz1_tools.FOCUS_WINDOW_TASKS
-            and user_prompt
-            and len(items_for_model) == 1
-            and len(items_for_model[0].text) > MAX_PAGE_CHARS
-        ):
-            orig_item = items_for_model[0]
-            mevzuat_window_original_chars = len(orig_item.text)
-            windowed_text = faz1_tools.select_mevzuat_window(
-                orig_item.text, user_prompt, MAX_PAGE_CHARS
-            )
-            budget_items = [
-                ContextItem(
-                    kind=orig_item.kind,
-                    title=orig_item.title,
-                    url=orig_item.url,
-                    text=windowed_text,
-                )
-            ]
-
-        if task == "karsilastir":
-            trimmed_items, sent_chars, original_chars, truncated = apply_fair_context_budget(
-                budget_items, MAX_PAGE_CHARS
-            )
-        else:
-            trimmed_items, sent_chars, original_chars, truncated = apply_context_budget(
-                budget_items, MAX_PAGE_CHARS
-            )
-        if mevzuat_window_original_chars is not None:
-            original_chars = mevzuat_window_original_chars
-            truncated = True
-        if items_for_model:
-            meta_payload: dict[str, Any] = {
-                "type": "meta",
-                "requestId": rid,
-                "truncated": truncated,
-                "sentChars": sent_chars,
-                "originalChars": original_chars,
-                "contextCount": len(trimmed_items),
-            }
-            if injection_suspected:
-                meta_payload["injectionSuspected"] = True
-                meta_payload["injectionSamples"] = injection_samples
-            if redacted_secrets:
-                meta_payload["redactedSecrets"] = redacted_secrets
-            self.send(meta_payload)
+        trimmed_items, sent_chars, original_chars, truncated, injection_suspected = self._budget_and_meta(
+            rid, task, user_prompt, items_for_model, redacted_secrets
+        )
 
         wrapped_prompt = build_wrapped_prompt(prompt, trimmed_items)
 
@@ -2314,37 +2587,11 @@ class BridgeHost:
                 }
             )
             return
-        valid_structured: Optional[bool] = None
-        leak_redacted = False
-        if is_structured_task and task_ctx is not None:
-            raw_output = "".join(raw_chunks).strip() or str(result_obj.get("response") or "").strip()
-            validated = self._finalize_structured_task(task_ctx, raw_output, trimmed_items)
-            valid_structured = bool(validated.get("valid", False))
-            leak_redacted = bool(validated.get("leakRedacted", False))
-            self.send(
-                {
-                    "type": "structured",
-                    "requestId": rid,
-                    "task": task,
-                    **validated,
-                }
-            )
-        else:
-            full_text = "".join(raw_chunks) if raw_chunks else str(result_obj.get("response") or "")
-            cleaned_text, leak_count = redact_is_beyni_leak(full_text)
-            leak_redacted = leak_count > 0
-            cleaned_text, _semicolon_fixes = fix_semicolons(cleaned_text)
-            if not sent_delta and cleaned_text:
-                self.send({"type": "delta", "requestId": rid, "text": cleaned_text})
-            final_payload: dict[str, Any] = {
-                "type": "final",
-                "requestId": rid,
-                "text": cleaned_text,
-            }
-            if leak_redacted:
-                final_payload["leakRedacted"] = True
-                final_payload["warnings"] = [LEAK_REDACTED_WARNING]
-            self.send(final_payload)
+        joined = "".join(raw_chunks)
+        raw_text = joined if joined.strip() else str(result_obj.get("response") or "")
+        valid_structured, leak_redacted = self._emit_page_output(
+            rid, task, task_ctx, is_structured_task, raw_text, sent_delta, trimmed_items
+        )
 
         denied = result_obj.get("denied_actions") or []
         status = str(result_obj.get("status") or "SUCCESS")
@@ -2371,6 +2618,258 @@ class BridgeHost:
                 "securityNotices": denied,
             }
         )
+
+    def _ollama_char_budget(self) -> int:
+        return int((self.ollama_num_ctx - OLLAMA_OUTPUT_RESERVE_TOKENS) * OLLAMA_CHARS_PER_TOKEN)
+
+    def _ollama_events(
+        self, body: dict[str, Any], deadline: float, cancel_event: threading.Event
+    ) -> Iterator[dict[str, Any]]:
+        """/api/chat akışını okur. İptal ve süre ana iş parçacığında denetlenir."""
+        conn = self._ollama_conn(PAGE_TIMEOUT_SEC)
+        q: "queue.Queue[tuple[Any, ...]]" = queue.Queue()
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+        def _worker() -> None:
+            try:
+                conn.request("POST", "/api/chat", body=payload, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    q.put(("http_error", resp.status, resp.read(OLLAMA_MAX_ERROR_BYTES)))
+                    return
+                while True:
+                    line = resp.readline(OLLAMA_MAX_LINE_BYTES)
+                    if not line:
+                        break
+                    q.put(("line", line))
+            except BaseException as exc:  # noqa: BLE001 - hata ana akışa taşınır
+                q.put(("exc", exc))
+            finally:
+                q.put(("end",))
+
+        threading.Thread(target=_worker, daemon=True).start()
+        try:
+            while True:
+                if cancel_event.is_set():
+                    raise InterruptedError("İstek iptal edildi.")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Model yanıt süresi zaman aşımına uğradı.")
+                try:
+                    item = q.get(timeout=min(0.2, remaining))
+                except queue.Empty:
+                    continue
+                if item[0] == "end":
+                    return
+                if item[0] == "http_error":
+                    raise OllamaModelError(ollama_error_text(item[2], item[1]))
+                if item[0] == "exc":
+                    if cancel_event.is_set():
+                        raise InterruptedError("İstek iptal edildi.")
+                    if isinstance(item[1], ConnectionError):
+                        raise OllamaModelError(OLLAMA_DOWN_MESSAGE)
+                    raise OllamaModelError(f"Ollama bağlantısı kesildi ({type(item[1]).__name__}).")
+                line = item[1].strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict):
+                    yield ev
+        finally:
+            _abort_http(conn)
+
+    def _run_ollama_page(
+        self, msg: dict[str, Any], rid: str, cancel_event: threading.Event, *,
+        started: float, model: str, task: Optional[str], task_ctx: Optional[dict[str, Any]],
+        is_structured_task: bool, prompt: str, user_prompt: str, new_session: bool,
+        items: list[ContextItem], redacted_secrets: int,
+    ) -> None:
+        """Sayfa isteğini yerel Ollama modeliyle yanıtlar.
+
+        agy yolundaki korumaların hepsi aynen uygulanır. Bağlam maskelenir, sarmalanır ve
+        enjeksiyon için taranır. Yanıt şema denetiminden ve sızıntı süzgecinden geçer.
+        İstekte araç tanımı gönderilmez, araç çağrısı gelirse yanıt engellenir.
+        """
+        if self.ollama_endpoint is None:
+            raise ValueError(self.ollama_url_error or "Ollama desteği kapalı.")
+        name = model[len(OLLAMA_PREFIX):]
+        try:
+            caps = self._ollama_model_caps(name)
+        except OllamaModelError as exc:
+            log_meta(self.log_path, "run_error", requestId=rid, mode="page", backend="ollama",
+                     task=task, code="MODEL_ERROR")
+            self.send({"type": "error", "requestId": rid, "code": "MODEL_ERROR", "message": str(exc)})
+            return
+        now = time.monotonic()
+
+        conv: Optional[OllamaConversation] = None
+        conv_id: Optional[str] = None
+        with self.state_lock:
+            for key in [k for k, c in self.ollama_conversations.items()
+                        if now - c.last_used > OLLAMA_CONVERSATION_TTL_SEC]:
+                self.ollama_conversations.pop(key, None)
+            if task is None and not new_session:
+                candidate = str(msg.get("conversationId") or "")
+                if RESUME_ID_RE.match(candidate):
+                    found = self.ollama_conversations.get(candidate)
+                    if found is not None and found.model == model:
+                        conv, conv_id = found, candidate
+                    else:
+                        self.send({
+                            "type": "warning",
+                            "requestId": rid,
+                            "message": "Önceki konuşma sürdürülemedi, bu soru yeni konuşmada yanıtlanıyor.",
+                        })
+        if conv is None:
+            conv_id = str(uuid.uuid4())
+            conv = OllamaConversation(model=model, messages=[], context_hashes=set(), last_used=now)
+        continuing = bool(conv.messages)
+
+        # Geçmişe, bu turda gönderilecek bağlamdan artan pay ayrılır. Önceki turda gönderilen
+        # sayfa yeniden gönderilmez, geçmişte durur. Geçmiş kırpılırsa o sayfanın modelde
+        # kaldığı varsayılmaz. Bağlam yeniden gönderilir ve geçmiş ona göre bir kez daha kırpılır.
+        system_prompt = strip_frontmatter(self.page_agent_path.read_text(encoding="utf-8"))
+        total_budget = self._ollama_char_budget() - len(system_prompt) - len(prompt) - 2000
+
+        def _pending_chars(pending: list[ContextItem]) -> int:
+            text_chars = min(MAX_PAGE_CHARS, sum(len(it.text) for it in pending))
+            return text_chars + sum(len(it.title) + len(it.url) + OLLAMA_CONTEXT_OVERHEAD_CHARS for it in pending)
+
+        if continuing:
+            items_for_model = [it for it in items if context_fingerprint(it) not in conv.context_hashes]
+        else:
+            items_for_model = items
+        history = trim_ollama_history(conv.messages, total_budget - _pending_chars(items_for_model))
+        if len(history) != len(conv.messages):
+            conv.context_hashes = set()
+            items_for_model = items
+            history = trim_ollama_history(conv.messages, total_budget - _pending_chars(items_for_model))
+            conv.messages = history
+
+        trimmed_items, sent_chars, original_chars, truncated, injection_suspected = self._budget_and_meta(
+            rid, task, user_prompt, items_for_model, redacted_secrets
+        )
+        wrapped_prompt = build_wrapped_prompt(prompt, trimmed_items)
+
+        body: dict[str, Any] = {
+            "model": name,
+            "messages": [{"role": "system", "content": system_prompt}, *history,
+                         {"role": "user", "content": wrapped_prompt}],
+            "stream": True,
+            "options": {"num_ctx": self.ollama_num_ctx},
+        }
+        if "thinking" in caps:
+            body["think"] = False
+        if is_structured_task:
+            body["format"] = "json"
+
+        log_meta(
+            self.log_path, "run_start", requestId=rid, mode="page", backend="ollama", task=task,
+            model=model, prompt_chars=len(prompt), context_count=len(trimmed_items),
+            context_chars=sent_chars, original_chars=original_chars, truncated=truncated,
+            warm_reused=False, resumed=continuing, injection_suspected=injection_suspected,
+            redacted_secrets=redacted_secrets,
+        )
+
+        deadline = time.monotonic() + PAGE_TIMEOUT_SEC
+        raw_chunks: list[str] = []
+        sent_delta = False
+        thinking_shown = False
+        final_ev: Optional[dict[str, Any]] = None
+        events = self._ollama_events(body, deadline, cancel_event)
+        try:
+            for ev in events:
+                if ev.get("error"):
+                    raise OllamaModelError(ollama_error_text(json.dumps({"error": ev.get("error")}).encode("utf-8")))
+                message = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+                if message.get("tool_calls"):
+                    log_meta(self.log_path, "security_blocked", requestId=rid, mode="page", backend="ollama",
+                             task=task, model=model, code="SECURITY_BLOCKED",
+                             duration_ms=int((time.monotonic() - started) * 1000))
+                    self.send({
+                        "type": "error",
+                        "requestId": rid,
+                        "code": "SECURITY_BLOCKED",
+                        "message": "Sayfa modunda izin verilmeyen adım engellendi (tool_calls).",
+                    })
+                    return
+                if message.get("thinking") and not thinking_shown:
+                    thinking_shown = True
+                    self.send({"type": "status", "requestId": rid, "status": "thinking"})
+                chunk = str(message.get("content") or "")
+                if chunk:
+                    raw_chunks.append(chunk)
+                    if not is_structured_task:
+                        sent_delta = True
+                        self.send({"type": "delta", "requestId": rid, "text": chunk})
+                if ev.get("done"):
+                    final_ev = ev
+                    break
+        except OllamaModelError as exc:
+            log_meta(self.log_path, "run_error", requestId=rid, mode="page", backend="ollama",
+                     task=task, code="MODEL_ERROR")
+            self.send({"type": "error", "requestId": rid, "code": "MODEL_ERROR", "message": str(exc)})
+            return
+        finally:
+            events.close()
+
+        raw_text = "".join(raw_chunks)
+        if final_ev is None or not raw_text.strip():
+            reason = "Ollama yanıtı tamamlamadan kapandı." if final_ev is None else "Model boş yanıt döndürdü."
+            log_meta(self.log_path, "run_error", requestId=rid, mode="page", backend="ollama",
+                     task=task, code="MODEL_ERROR")
+            self.send({"type": "error", "requestId": rid, "code": "MODEL_ERROR", "message": reason})
+            return
+        if str(final_ev.get("done_reason") or "") == "length":
+            self.send({
+                "type": "warning",
+                "requestId": rid,
+                "message": "Yanıt modelin bağlam sınırına takıldı ve kesilmiş olabilir.",
+            })
+
+        valid_structured, leak_redacted = self._emit_page_output(
+            rid, task, task_ctx, is_structured_task, raw_text, sent_delta, trimmed_items
+        )
+
+        conv.messages = conv.messages + [
+            {"role": "user", "content": wrapped_prompt},
+            {"role": "assistant", "content": raw_text.strip()},
+        ]
+        for it in items_for_model[: len(trimmed_items)]:
+            conv.context_hashes.add(context_fingerprint(it))
+        conv.last_used = time.monotonic()
+        with self.state_lock:
+            assert conv_id is not None
+            self.ollama_conversations[conv_id] = conv
+            self.ollama_conversations.move_to_end(conv_id)
+            while len(self.ollama_conversations) > OLLAMA_MAX_CONVERSATIONS:
+                self.ollama_conversations.popitem(last=False)
+
+        input_tokens = final_ev.get("prompt_eval_count")
+        output_tokens = final_ev.get("eval_count")
+        duration = round(time.monotonic() - started, 2)
+        log_meta(
+            self.log_path, "run_done", requestId=rid, mode="page", backend="ollama", task=task,
+            model=model, status="SUCCESS", valid=valid_structured, leak_redacted=leak_redacted,
+            duration_ms=int(duration * 1000), input_tokens=input_tokens, output_tokens=output_tokens,
+        )
+        usage: dict[str, Any] = {}
+        if isinstance(input_tokens, int):
+            usage["input_tokens"] = input_tokens
+        if isinstance(output_tokens, int):
+            usage["output_tokens"] = output_tokens
+        self.send({
+            "type": "done",
+            "requestId": rid,
+            "conversationId": conv_id,
+            "status": "SUCCESS",
+            "durationSeconds": duration,
+            "usage": usage,
+            "securityNotices": [],
+        })
 
     def _run_image_mode(self, msg: dict[str, Any], rid: str, cancel_event: threading.Event) -> None:
         """Tek görselli isteği araçsız ajanla ACP üzerinden çalıştırır. Konuşma sürdürülmez."""
