@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>AGY Asistan</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span id="statusDot" class="status-dot status-connecting" title="Yerel köprü bağlanıyor…"></span>
+        <span class="brand-name">AGY</span>
+      </div>
+      <div class="topbar-right">
+        <button id="newChatBtn" class="icon-btn" type="button" title="Yeni sohbet" aria-label="Yeni sohbet">+</button>
+        <button id="themeToggleBtn" class="icon-btn" type="button" title="Açık / koyu tema değiştir" aria-label="Tema değiştir">☾</button>
+        <div class="popover-anchor">
+          <button id="moreMenuBtn" class="icon-btn" type="button" title="Seçenekler" aria-label="Diğer seçenekler" aria-expanded="false">···</button>
+          <div id="morePopover" class="popover-menu popover-down" hidden>
+            <button id="refreshCatalogBtn" class="popover-item" type="button">Modelleri yenile</button>
+            <button id="openCommandsSettingsBtn" class="popover-item" type="button">Hazır komut ayarları</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <section id="commandSettingsPanel" class="drawer-panel" aria-label="Hazır komut ayarları" hidden>
+      <div class="drawer-head">
+        <h2 class="drawer-title">Hazır Komutlar</h2>
+        <button id="closeCommandsSettingsBtn" class="icon-btn" type="button" title="Kapat" aria-label="Hazır komutları kapat"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+      <p class="drawer-hint">Alan adlarını virgülle ayırın (ör. mevzuat.gov.tr, resmigazete.gov.tr). Özel komutlar yalnız düz istem olarak gönderilir.</p>
+      <div id="commandSettingsList" class="command-settings-list"></div>
+      <div class="command-add-box">
+        <div class="command-add-title">Yeni özel komut ekle</div>
+        <div class="command-add-row">
+          <input id="newCmdNameInput" class="drawer-input" type="text" placeholder="/komut" aria-label="Yeni komut adı">
+          <input id="newCmdDomainsInput" class="drawer-input" type="text" placeholder="Alan adları (isteğe bağlı)" aria-label="Yeni komut alan adları">
+        </div>
+        <textarea id="newCmdPromptInput" class="drawer-textarea" rows="2" placeholder="Bu komut çalıştırıldığında gönderilecek istem metni…" aria-label="Yeni komut istem metni"></textarea>
+        <div class="drawer-actions">
+          <button id="addCustomCommandBtn" class="faz1-btn" type="button">Komut Ekle</button>
+          <button id="resetCommandsBtn" class="text-link-btn" type="button">Varsayılanlara sıfırla</button>
+        </div>
+      </div>
+    </section>
+
+    <main id="chatStream" class="chat-stream" aria-live="polite">
+      <div id="emptyState" class="empty-state">
+        <svg class="empty-logo" viewBox="0 0 32 32" width="32" height="32" aria-hidden="true">
+          <path fill="currentColor" d="M16 3l2.6 8.4L27 14l-8.4 2.6L16 25l-2.6-8.4L5 14l8.4-2.6z"/>
+          <circle cx="25.5" cy="6.5" r="2" fill="currentColor" opacity="0.6"/>
+        </svg>
+        <p id="activeTabHint" class="empty-tab-hint">Aktif sayfa okunuyor…</p>
+        <div class="empty-suggestions">
+          <button class="suggestion-btn" type="button" data-action="summarize">Bu sayfayı özetle</button>
+          <button class="suggestion-btn" type="button" data-action="bullets">Maddeler çıkar</button>
+          <button class="suggestion-btn" type="button" data-action="critique">Eleştirel analiz</button>
+        </div>
+      </div>
+    </main>
+
+    <footer class="composer-wrap">
+      <div id="runtimeNotice" class="runtime-notice" role="status" hidden></div>
+
+      <section id="compareDrawer" class="drawer-panel drawer-compact" aria-label="İki sekme karşılaştır" hidden>
+        <div class="drawer-head">
+          <h2 class="drawer-title">Karşılaştırmak için 2 sekme seçin</h2>
+          <button id="closeCompareDrawerBtn" class="icon-btn" type="button" title="Kapat" aria-label="Karşılaştırmayı kapat"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        </div>
+        <div id="compareTabList" class="compare-tab-list" role="group" aria-label="Açık http ve https sekmeleri"></div>
+        <div class="drawer-actions">
+          <span id="compareSelectionCount" class="char-stats">0 / 2 sekme seçili</span>
+          <div class="drawer-actions-right">
+            <button id="refreshCompareTabsBtn" class="icon-btn icon-btn-sm" type="button" title="Sekme listesini yenile" aria-label="Sekme listesini yenile"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg></button>
+            <button id="runCompareBtn" class="faz1-btn is-primary" type="button" disabled>Karşılaştır</button>
+          </div>
+        </div>
+      </section>
+
+      <div id="faz1Toolbar" class="faz1-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="Sayfa araçları">
+        <button id="bultenBtn" class="faz1-btn" type="button" data-task="bulten" aria-label="Haber sayfasından haftalık bülten için kaynak kartı çıkarır ve panoya kopyalar." data-tip="Haber sayfasından haftalık bülten için kaynak kartı çıkarır ve panoya kopyalar.">
+          <svg class="task-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 22h16a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v16a2 2 0 0 1-2 2Zm0 0a2 2 0 0 1-2-2v-9c0-1.1.9-2 2-2h2"/>
+            <path d="M18 14h-8"/>
+            <path d="M15 18h-5"/>
+            <rect x="10" y="6" width="8" height="4" rx="1"/>
+          </svg>
+        </button>
+        <button id="mevzuatBtn" class="faz1-btn" type="button" data-task="mevzuat" aria-label="Mevzuat maddelerini birebir alıntılar ve alıntıyı sayfa metniyle karşılaştırır." data-tip="Mevzuat maddelerini birebir alıntılar ve alıntıyı sayfa metniyle karşılaştırır.">
+          <svg class="task-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3v18"/>
+            <path d="M8 21h8"/>
+            <path d="M5 7h14"/>
+            <path d="M5 7l-2.5 6a3 3 0 0 0 5 0L5 7Z"/>
+            <path d="M19 7l-2.5 6a3 3 0 0 0 5 0L19 7Z"/>
+          </svg>
+        </button>
+        <button id="firsatBtn" class="faz1-btn" type="button" data-task="firsat" aria-label="İhale ya da duyurudan YZO İşler Sheet'ine yapıştırılacak taslak satır çıkarır." data-tip="İhale ya da duyurudan YZO İşler Sheet'ine yapıştırılacak taslak satır çıkarır.">
+          <svg class="task-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/>
+            <circle cx="12" cy="12" r="5"/>
+            <circle cx="12" cy="12" r="1.5"/>
+          </svg>
+        </button>
+        <div class="gonderi-group">
+          <button id="gonderiBtn" class="faz1-btn" type="button" data-task="gonderi" aria-label="Sayfadan LinkedIn ya da Threads taslağı yazar ve yazım ölçümünü gösterir." data-tip="Sayfadan LinkedIn ya da Threads taslağı yazar ve yazım ölçümünü gösterir.">
+            <svg class="task-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M22 2L11 13"/>
+              <path d="M22 2L15 22L11 13L2 9L22 2Z"/>
+            </svg>
+          </button>
+          <select id="gonderiPlatformSelect" class="platform-select" aria-label="Gönderi platformu" title="Gönderi platformu">
+            <option value="linkedin">LinkedIn</option>
+            <option value="threads">Threads</option>
+          </select>
+        </div>
+        <button id="karsilastirBtn" class="faz1-btn" type="button" data-task="karsilastir" aria-expanded="false" aria-label="İki sekmedeki iddiaları karşılaştırır." data-tip="İki sekmedeki iddiaları karşılaştırır.">
+          <svg class="task-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M16 3l4 4-4 4"/>
+            <path d="M20 7H4"/>
+            <path d="M8 21l-4-4 4-4"/>
+            <path d="M4 17h16"/>
+          </svg>
+        </button>
+        <button id="gelenBtn" class="faz1-btn" type="button" data-task="gelen" aria-label="Gmail'deki okunmamış e-postaları sınıflandırır ve kısa özetini çıkarır." data-tip="Gmail'deki okunmamış e-postaları sınıflandırır ve kısa özetini çıkarır.">
+          <svg class="task-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2.5" y="5" width="19" height="14" rx="2"/>
+            <path d="M3 7.5l9 6 9-6"/>
+          </svg>
+        </button>
+        <button id="altyaziBtn" class="faz1-btn" type="button" data-task="altyazi" aria-label="Açık YouTube videosunun transkriptini Türkçe altyazıya çevirir ve videonun üstünde gösterir." data-tip="Açık YouTube videosunun transkriptini Türkçe altyazıya çevirir ve videonun üstünde gösterir.">
+          <svg class="task-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2.5" y="5" width="19" height="14" rx="2"/>
+            <path d="M10.5 10.5a2.2 2.2 0 1 0 0 3"/>
+            <path d="M16.5 10.5a2.2 2.2 0 1 0 0 3"/>
+          </svg>
+        </button>
+        <button id="videoBtn" class="faz1-btn" type="button" data-task="video" aria-label="Açık YouTube videosunu transkriptinden özetler. Kutuya soru yazarsanız videoya göre yanıtlar." data-tip="Açık YouTube videosunu transkriptinden özetler. Kutuya soru yazarsanız videoya göre yanıtlar.">
+          <svg class="task-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2.5" y="5" width="19" height="14" rx="2"/>
+            <path d="M10 9.5v5l4.5-2.5z"/>
+          </svg>
+        </button>
+        <button id="ekranBtn" class="faz1-btn" type="button" data-task="ekran" aria-label="Ekranda görünen videodaki ya da sayfadaki yazıyı görüntüden okuyup Türkçeye çevirir. Kutuya soru yazarsanız görüntüye göre yanıtlar." data-tip="Ekranda görünen videodaki ya da sayfadaki yazıyı görüntüden okuyup Türkçeye çevirir. Kutuya soru yazarsanız görüntüye göre yanıtlar.">
+          <svg class="task-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 8V6a2 2 0 0 1 2-2h2"/>
+            <path d="M16 4h2a2 2 0 0 1 2 2v2"/>
+            <path d="M20 16v2a2 2 0 0 1-2 2h-2"/>
+            <path d="M8 20H6a2 2 0 0 1-2-2v-2"/>
+            <path d="M8 11.5h8"/>
+            <path d="M10 15h4"/>
+          </svg>
+        </button>
+        <button id="whatsappBtn" class="faz1-btn" type="button" data-task="whatsapp" aria-label="WhatsApp Web'deki okunmamış sohbetleri sınıflandırır ve kısa özetini çıkarır." data-tip="WhatsApp Web'deki okunmamış sohbetleri sınıflandırır ve kısa özetini çıkarır.">
+          <svg class="task-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 11.5a8.5 8.5 0 0 1-12.6 7.4L3 20.5l1.7-5A8.5 8.5 0 1 1 21 11.5Z"/>
+            <path d="M9 10.5h6"/>
+            <path d="M9 13.5h4"/>
+          </svg>
+        </button>
+        <button id="takvimBtn" class="faz1-btn" type="button" data-task="takvim" aria-label="Açık e-posta ya da sayfadaki etkinliği çıkarır ve dolu takvim formunu açar." data-tip="Açık e-posta ya da sayfadaki etkinliği çıkarır ve dolu takvim formunu açar.">
+          <svg class="task-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4.5" width="18" height="16.5" rx="2"/>
+            <path d="M3 9.5h18"/>
+            <path d="M8 2.5v4"/>
+            <path d="M16 2.5v4"/>
+            <path d="M12 13v5"/>
+            <path d="M9.5 15.5h5"/>
+          </svg>
+        </button>
+        <button id="pdfBtn" class="faz1-btn" type="button" aria-label="Açık sekmedeki PDF'i indirip metnini bağlama ekler." data-tip="Açık sekmedeki PDF'i indirip metnini bağlama ekler.">
+          <svg class="task-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/>
+            <polyline points="14 2 14 8 20 8"/>
+            <line x1="8" y1="13" x2="16" y2="13"/>
+            <line x1="8" y1="17" x2="13" y2="17"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="composer-card">
+        <div id="slashMenu" class="slash-menu" role="listbox" aria-label="Hazır komut önerileri" hidden></div>
+
+        <div id="contextTray" class="context-tray" hidden>
+          <div id="contextChips" class="context-chips"></div>
+          <div class="context-tray-meta">
+            <span id="contextCharStats" class="char-stats">0 / 60.000 kr</span>
+            <button id="clearContextBtn" class="icon-btn icon-btn-sm" type="button" title="Bağlamı temizle" aria-label="Bütün bağlamı temizle"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg></button>
+          </div>
+        </div>
+
+        <div id="imageTray" class="image-tray" hidden>
+          <img id="imageTrayThumb" class="image-tray-thumb" alt="Eklenen görsel">
+          <span class="image-tray-label">Görsel eklendi. Soru yazabilir ya da doğrudan gönderip çevirtebilirsiniz.</span>
+          <button id="imageTrayRemove" class="context-chip-remove" type="button" aria-label="Eklenen görseli çıkar">×</button>
+        </div>
+        <input id="imageFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" hidden>
+
+        <textarea
+          id="promptInput"
+          class="prompt-input"
+          rows="2"
+          placeholder="Sayfa hakkında sor, / ile komut seç, görsel yapıştır…"
+        ></textarea>
+
+        <div class="composer-toolbar">
+          <div class="toolbar-left">
+            <div class="popover-anchor">
+              <button id="addMenuBtn" class="tool-icon-btn" type="button" title="Bağlam ekle" aria-label="Bağlam seçenekleri" aria-expanded="false">+</button>
+              <div id="addPopover" class="popover-menu popover-up" hidden>
+                <button id="addPageBtn" class="popover-item" type="button">Sayfayı bağlam ekle</button>
+                <button id="addPdfBtn" class="popover-item" type="button">PDF'i indir ve oku</button>
+                <button id="addSelectionBtn" class="popover-item" type="button">Seçili metni ekle</button>
+                <button id="addLinkBtn" class="popover-item" type="button">Sadece başlık ve URL</button>
+                <button id="addTabsBtn" class="popover-item" type="button">Açık sekmeleri ekle</button>
+                <button id="addImageBtn" class="popover-item" type="button">Görsel ekle</button>
+              </div>
+            </div>
+            <button id="togglePageBtn" class="page-toggle-btn" type="button" title="Aktif sayfayı bağlama ekle" aria-label="Aktif sayfayı bağlama ekle" aria-pressed="false">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/>
+                <polyline points="14 2 14 7 19 7"/>
+                <path d="M20.5 11.5l-5 5a2.12 2.12 0 0 1-3-3l5-5a1.25 1.25 0 0 1 1.77 1.77l-4.6 4.6"/>
+              </svg>
+            </button>
+          </div>
+
+          <div class="toolbar-right">
+            <select id="modelSelect" class="model-select" aria-label="Model seçimi"></select>
+            <button id="stopBtn" class="send-btn is-stop" type="button" title="Durdur" aria-label="Yanıtı durdur" hidden>■</button>
+            <button id="sendBtn" class="send-btn" type="button" title="Gönder (Enter)" aria-label="Gönder">↑</button>
+          </div>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.log
+.DS_Store
+*.pem
+host/run_host.bat
+host/com.yzo.agy_bridge.json
+sandbox-cwd/*
+!sandbox-cwd/.gitkeep
+host/sheet_columns.json
