@@ -202,6 +202,8 @@ const state = {
   running: null,
   pendingPdf: null,
   pendingImage: null,
+  // Son görsel ve o görsel üzerine sorulan turlar. Takip sorusu aynı görselle sorulur (14 Ara 2026).
+  imageThread: null,
   subtitleJob: null,
   subtitleUi: null,
   rafPending: false,
@@ -1979,9 +1981,18 @@ function handleHostMessage(msg) {
       state.conversationId = msg.conversationId;
     }
     if (run.image) {
-      // Görsel yanıtı metin konuşmasında yoktur. Sonraki soru yeni konuşmada sorulur.
+      // Görsel yanıtı sayfa konuşmasında yoktur. Takip sorusu aynı görselle ve önceki turlarla sorulur.
       state.forceNewSession = true;
       state.conversationId = null;
+      const answer = String(run.text || "").trim();
+      if (answer && run.imagePayload) {
+        const turn = { q: run.imageQuestion || "", a: answer };
+        if (run.imageFollowUp && state.imageThread && state.imageThread.image === run.imagePayload) {
+          state.imageThread.turns = [...state.imageThread.turns, turn].slice(-IMAGE_THREAD_MAX_TURNS);
+        } else {
+          state.imageThread = { image: run.imagePayload, model: run.model, turns: [turn] };
+        }
+      }
     }
 
     const metaParts = [];
@@ -2111,7 +2122,8 @@ async function sendRunRequest(
     userDisplayText = "",
     overrideContextItems = null,
     video = null,
-    image = null
+    image = null,
+    imageHistory = null
   } = {}
 ) {
   const prompt = String(promptText || "").trim().slice(0, MAX_CLIENT_PROMPT_CHARS);
@@ -2176,9 +2188,15 @@ async function sendRunRequest(
   const modelObj = state.models.find((m) => m.id === state.selectedModel);
   const modelLabel = modelObj?.label || state.selectedModel;
 
-  const ctxNote = image ? "+1 görsel" : trimmedContext.length > 0 ? `+${trimmedContext.length} bağlam` : "";
+  const ctxNote = imageHistory
+    ? "aynı görsel"
+    : image
+      ? "+1 görsel"
+      : trimmedContext.length > 0
+        ? `+${trimmedContext.length} bağlam`
+        : "";
   const shownPrompt = userDisplayText || (task ? TASK_DISPLAY_LABELS[task] : prompt);
-  appendUserMessage(shownPrompt, ctxNote, image?.thumbUrl || "");
+  appendUserMessage(shownPrompt, ctxNote, imageHistory ? "" : image?.thumbUrl || "");
   const ui = createAssistantMessage();
 
   state.running = {
@@ -2195,6 +2213,9 @@ async function sendRunRequest(
     // Video yanıtında damgalar tıklanır. Kaynak bilgisi indirilen dosyanın başlığına gider.
     video: video && video.videoId ? video : null,
     image: Boolean(image),
+    imagePayload: image || null,
+    imageQuestion: image ? shownPrompt : "",
+    imageFollowUp: Boolean(image && imageHistory),
     source: sourceItems.length === 1 ? { title: sourceItems[0].title || "", url: sourceItems[0].url || "" } : null,
     shownPrompt,
     ui
@@ -2215,6 +2236,12 @@ async function sendRunRequest(
   }
   if (image) {
     payload.image = { mimeType: image.mimeType, data: image.data };
+    if (Array.isArray(imageHistory) && imageHistory.length > 0) {
+      payload.imageHistory = imageHistory;
+    }
+  } else {
+    // Görselsiz her istek görsel sohbetini bitirir.
+    state.imageThread = null;
   }
   // Süren sohbet kimliği, host'un süresi dolmuş konuşmayı sürdürmesini sağlar (25 Kas 2026).
   if (!newSession && state.conversationId) {
@@ -2226,6 +2253,8 @@ async function sendRunRequest(
   state.port.postMessage(payload);
   return true;
 }
+
+const IMAGE_THREAD_MAX_TURNS = 6;
 
 const CALENDAR_FORM_PREFIX = "https://calendar.google.com/calendar/render";
 let lastGmailLinks = {};
@@ -3431,6 +3460,7 @@ function startNewChat() {
   }
   state.forceNewSession = true;
   state.conversationId = null;
+  state.imageThread = null;
   // Yeni sohbet eklenmiş sayfa, seçim, PDF ve sekme bağlamını da bırakır (22 Kas 2026).
   state.contextItems = [];
   closeCompareDrawer();
@@ -3840,6 +3870,21 @@ async function submitComposerPrompt() {
   if (state.contextItems.length === 0 && looksLikeCalendarQuestion(text)) {
     const sentAgenda = await runCalendarQuestion(text);
     if (sentAgenda) {
+      els.promptInput.value = "";
+      autoResizePrompt();
+    }
+    return;
+  }
+  // Görselden sonra gelen soru, sayfa bağlamı eklenmediyse aynı görsel üzerine sorulur (14 Ara 2026).
+  const thread = state.imageThread;
+  if (thread && state.contextItems.length === 0 && thread.model === state.selectedModel) {
+    const typed = text.trim();
+    const sentFollow = await sendRunRequest(buildImagePrompt(typed), {
+      userDisplayText: typed,
+      image: thread.image,
+      imageHistory: thread.turns.slice()
+    });
+    if (sentFollow) {
       els.promptInput.value = "";
       autoResizePrompt();
     }
